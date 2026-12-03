@@ -427,7 +427,8 @@ export async function getRepoSession(
 }
 
 /**
- * Lists messages for one chat session owned by the caller.
+ * Lists messages for one chat session owned by the caller in chronological
+ * order, oldest first, so the latest message appears at the end.
  *
  * @throws ApiError 404 when the session is missing or not owned
  */

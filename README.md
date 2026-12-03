@@ -178,10 +178,10 @@ Interactive docs: `http://localhost:3000/api-docs`
 | `POST` | `/api/v1/repos/:id/sync` | Yes | Re-index a repository |
 | `DELETE` | `/api/v1/repos/:id` | Yes | Delete workspace, index, sessions, messages |
 | `POST` | `/api/v1/repos/:id/sessions` | Yes | Create a chat session for one repo |
-| `GET` | `/api/v1/repos/:id/sessions` | Yes | List a repo's sessions (paginated) |
+| `GET` | `/api/v1/repos/:id/sessions` | Yes | List a repo's sessions (paginated, most recently active first) |
 | `GET` | `/api/v1/sessions/:id` | Yes | Get a session (owner only) |
 | `DELETE` | `/api/v1/sessions/:id` | Yes | Delete a session and its messages |
-| `GET` | `/api/v1/sessions/:id/messages` | Yes | List messages (paginated) |
+| `GET` | `/api/v1/sessions/:id/messages` | Yes | List messages (paginated, oldest first) |
 | `POST` | `/api/v1/sessions/:id/messages` | Yes | Ask a question, get a cited answer |
 
 All protected routes require:

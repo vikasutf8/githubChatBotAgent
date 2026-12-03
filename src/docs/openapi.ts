@@ -336,6 +336,7 @@ export const openApiDocument = {
       get: {
         tags: ['Messages'],
         summary: 'List messages in a chat session',
+        description: 'Returns messages in chronological order, oldest first.',
         operationId: 'listSessionMessages',
         security: [{ bearerAuth: [] }],
         parameters: [
