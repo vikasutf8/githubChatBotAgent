@@ -118,7 +118,7 @@ GITHUB_CLONE_TIMEOUT_MS=120000
 
 # Gemini
 GEMINI_API_KEY=
-GEMINI_CHAT_MODEL=gemini-2.0-flash
+GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
 GEMINI_EMBEDDING_MODEL=gemini-embedding-001
 GEMINI_TIMEOUT_MS=30000
 
@@ -144,8 +144,10 @@ SYNC_LOCK_TTL_MS=600000
 
 # Retrieval / chat
 RETRIEVAL_TOP_K=10
-RETRIEVAL_SCORE_THRESHOLD=0.7
+RETRIEVAL_SCORE_THRESHOLD=0.55
 CHAT_HISTORY_WINDOW=10
+CHAT_MAX_INPUT_TOKENS=12000
+CHAT_TEMPERATURE=0.2
 MAX_OUTPUT_TOKENS=1500
 
 # Rate limiting (in-memory store for now; Redis store planned)
@@ -163,6 +165,13 @@ Notes:
 
 - Model names, embedding dimensions, and Pinecone parameters must be verified
   against current provider docs at implementation time (checklist #9/#10).
+- `gemini-3.8-flash` was the provider-recommended replacement for the retired
+  `gemini-2.0-flash`, but it returned 503 during verification; the working
+  default is `gemini-3.5-flash-lite`. Switch with `GEMINI_CHAT_MODEL` when
+  capacity allows.
+- `RETRIEVAL_SCORE_THRESHOLD=0.55` was calibrated against `gemini-embedding-001`
+  on the test repo: unrelated questions scored about 0.49, relevant chunks
+  about 0.60-0.71. Raising it tightens grounding; lowering it adds recall.
 - Secrets are never logged or returned in API responses.
 
 ---
@@ -295,21 +304,24 @@ Rules:
 
 ## 6. Chat / RAG pipeline
 
-Trigger: `POST /api/v1/sessions/:sessionId/messages` (planned).
+Trigger: `POST /api/v1/sessions/:sessionId/messages`.
 
 ```
 validate body + ownership (session + its workspace belong to the user)
-  → load session summary + recent messages (memory window)
-  → embed question (query task)
-  → Pinecone query: topK, score threshold, metadata filter on user's repo IDs
-  → drop low-score chunks; if none, return "not found in indexed code"
+  → verify workspace.status === ready
+  → load recent messages (memory window; rolling summary not implemented yet)
+  → embed question (RETRIEVAL_QUERY task)
+  → Pinecone query against the session workspace's dedicated index
+        (topK + score threshold; no cross-repo filter needed)
+  → drop low-score chunks, validate metadata, dedupe; if none, return
+        "not found in indexed code" without calling the LLM
   → build numbered context blocks with citations
   → assemble prompt within token budget:
-        system rules + session summary + recent messages
-        + retrieved chunks + reserved output tokens
+        system rules + recent messages + retrieved chunks + output reserve
   → Gemini generate (low temperature)
+  → validate citations; invalid/missing citations fail closed
   → persist user message + assistant message (answer, sources, usage)
-  → return { answer, sources[] }
+  → return { answer, sources[], tokenUsage }
 ```
 
 ### 6.1 System prompt rules (versioned in code)
@@ -327,7 +339,7 @@ validate body + ownership (session + its workspace belong to the user)
 | Slot                | Budget policy                                      |
 | ------------------- | -------------------------------------------------- |
 | System prompt       | fixed, never trimmed                               |
-| Conversation memory | recent `CHAT_HISTORY_WINDOW` messages + summary    |
+| Conversation memory | recent `CHAT_HISTORY_WINDOW` messages (summary later) |
 | Retrieved context   | top-K chunks, trimmed from lowest score first      |
 | Output reserve      | `MAX_OUTPUT_TOKENS` always reserved                |
 
@@ -393,7 +405,7 @@ Refresh tokens, `/auth/me`, and logout-all are planned for a later milestone.
 Private repos use the server-level `GITHUB_TOKEN`; per-user GitHub tokens are
 not stored in this milestone.
 
-### Repo sessions and messages (planned)
+### Repo sessions and messages (implemented)
 
 | Method | Path                             | Auth | Description                              |
 | ------ | -------------------------------- | ---- | ---------------------------------------- |
@@ -478,7 +490,7 @@ unique; `{ userId: 1, createdAt: -1 }`.
 | `repoSessionName` | string   | max 120 chars                              |
 | `createdAt` / `updatedAt` | Date | timestamps                        |
 
-Indexes: `{ userId: 1, repoWorkspaceId: 1, createdAt: -1 }`;
+Indexes: `{ userId: 1, repoWorkspaceId: 1, updatedAt: -1 }`;
 `{ repoWorkspaceId: 1 }`.
 
 ### `repo_messages` (implemented)
@@ -497,7 +509,7 @@ Messages are their own collection; sessions never hold unbounded arrays.
 | `tokenUsage`      | object   | prompt/completion tokens (assistant only)  |
 | `createdAt` / `updatedAt` | Date | timestamps                        |
 
-Indexes: `{ repoSessionId: 1, createdAt: 1 }`;
+Indexes: `{ repoSessionId: 1, createdAt: 1, _id: 1 }`;
 `{ repoWorkspaceId: 1, userId: 1 }`; `{ userId: 1, createdAt: -1 }`.
 
 ### `sync_jobs` (optional, for visibility)
@@ -528,8 +540,9 @@ Indexes: `{ repoSessionId: 1, createdAt: 1 }`;
 
 - `express-rate-limit` middleware with an in-memory store (Redis store planned).
 - Global API limit + stricter limits for `/auth/*` and AI endpoints.
-- Implemented now: `/repos` connect and `/repos/:id/sync` use the AI limiter
-  (`AI_RATE_LIMIT_MAX`); chat/search will use it when added.
+- Implemented now: `/repos` connect, `/repos/:id/sync`, and
+  `/sessions/:id/messages` use the AI limiter (`AI_RATE_LIMIT_MAX`); search
+  will use it when added.
 
 ### Pagination
 
@@ -620,8 +633,9 @@ curl http://localhost:3000/health
 | M1        | Auth: signup/signin/signout (JWT + Redis denylist), Zod, bcrypt       | ✅ Protected route rejects missing/invalid/revoked token |
 | M2        | GitHub connect: repo record, clone, metadata, commit SHA              | ✅ Connects, clones, records commit SHA                   |
 | M3        | Ingestion: filter, chunk, embed, upsert, delete repo vectors          | ✅ Sync reaches ready with counts when keys are set       |
-| M4        | Retrieval + chat: embed query, top-K, prompt, Gemini answer, sources  | Cited answers; "not found" path works                   |
-| M5        | Conversations + memory: messages, window, rolling summary, pagination | Follow-up questions use history; lists paginate         |
+| M4        | Retrieval + chat: embed query, top-K, prompt, Gemini answer, sources  | ✅ Cited answers; "not found" path works                 |
+| M5        | Conversations + memory: messages, window, pagination                  | ✅ Follow-up questions use recent history; lists paginate |
+| M5b       | Rolling summary + optional Redis context cache                        | Planned; recent window is the current memory strategy    |
 | M6        | (Future) multi-repo sessions and cross-repo index retrieval          | Cross-repo question returns citations from selected workspaces |
 | M7        | Hardening: rate limits, timeouts, retries, validation, redaction      | 13-point checklist passes on all touched code           |
 | M8        | Polish: docs sync, source payload shape, sync progress                | `problem.md` / `build.md` / `structure.md` accurate     |

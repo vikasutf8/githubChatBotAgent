@@ -23,7 +23,7 @@ const repoSessionSchema = new Schema<RepoSession>(
   { timestamps: true, collection: 'repo_sessions' },
 );
 
-repoSessionSchema.index({ userId: 1, repoWorkspaceId: 1, createdAt: -1 });
+repoSessionSchema.index({ userId: 1, repoWorkspaceId: 1, updatedAt: -1 });
 repoSessionSchema.index({ repoWorkspaceId: 1 });
 
 export const RepoSessionModel = model<RepoSession>('RepoSession', repoSessionSchema);

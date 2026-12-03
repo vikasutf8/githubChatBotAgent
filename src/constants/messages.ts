@@ -14,14 +14,20 @@ export const MESSAGES = {
   REPO_NOT_FOUND: 'Repository not found or not accessible',
   REPO_ALREADY_CONNECTED: 'This repository is already connected',
   REPO_TOO_LARGE: 'Repository exceeds the indexing limits',
+  REPO_NOT_READY: 'Repository indexing is not ready for chat',
+  REPO_INDEX_UNAVAILABLE: 'Repository index is unavailable; re-sync the repository',
   NO_INDEXABLE_FILES: 'No indexable source files were found in this repository',
   SYNC_IN_PROGRESS: 'This repository is already being indexed',
   SYNC_FAILED: 'Repository indexing failed',
   GITHUB_ERROR: 'GitHub request failed',
   EMBEDDING_ERROR: 'Embedding generation failed',
+  CHAT_ERROR: 'Answer generation failed',
+  SESSION_NOT_FOUND: 'Chat session not found',
+  PROMPT_TOO_LARGE: 'Question is too large for the chat context',
   VECTOR_STORE_ERROR: 'Vector store operation failed',
   SERVICE_UNAVAILABLE: 'A required service is not configured',
   REPO_DELETED: 'Repository deleted',
+  SESSION_DELETED: 'Chat session deleted',
 } as const;
 
 export type MessageKey = keyof typeof MESSAGES;

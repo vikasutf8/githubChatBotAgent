@@ -29,7 +29,7 @@ const envSchema = z.object({
   GITHUB_CLONE_TIMEOUT_MS: z.coerce.number().int().positive().default(120000),
 
   GEMINI_API_KEY: z.string().default(''),
-  GEMINI_CHAT_MODEL: z.string().min(1).default('gemini-2.0-flash'),
+  GEMINI_CHAT_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
   GEMINI_EMBEDDING_MODEL: z.string().min(1).default('gemini-embedding-001'),
   GEMINI_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
 
@@ -52,8 +52,10 @@ const envSchema = z.object({
   SYNC_LOCK_TTL_MS: z.coerce.number().int().positive().default(600000),
 
   RETRIEVAL_TOP_K: z.coerce.number().int().positive().max(50).default(10),
-  RETRIEVAL_SCORE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.7),
+  RETRIEVAL_SCORE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.55),
   CHAT_HISTORY_WINDOW: z.coerce.number().int().positive().default(10),
+  CHAT_MAX_INPUT_TOKENS: z.coerce.number().int().positive().default(12000),
+  CHAT_TEMPERATURE: z.coerce.number().min(0).max(2).default(0.2),
   MAX_OUTPUT_TOKENS: z.coerce.number().int().positive().default(1500),
 
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),

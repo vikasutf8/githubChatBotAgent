@@ -3,9 +3,9 @@
 Backend lives at the **repository root** (no `backend/` subfolder).
 This file defines where code goes and which layer owns what.
 
-Legend: **(now)** = implemented in the current auth + repository indexing
-slice; **(planned)** = reserved for later milestones, do not create empty
-files.
+Legend: **(now)** = implemented in the current auth + repository indexing +
+query slice; **(planned)** = reserved for later milestones, do not create
+empty files.
 
 ---
 
@@ -26,11 +26,13 @@ chat-with-github/
 │   │   ├── auth.routes.ts        # POST /auth/signup, /auth/signin, /auth/signout
 │   │   ├── repository.routes.ts  # /repos connect/list/detail/status/sync/delete
 │   │   ├── health.routes.ts      # GET /health
-│   │   └── (planned) user.routes.ts, chat.routes.ts
+│   │   ├── chat.routes.ts         # /repos/:id/sessions, /sessions/:id/messages
+│   │   └── (planned) user.routes.ts
 │   ├── controllers/              # thin request/response adapters
 │   │   ├── auth.controller.ts
 │   │   ├── repository.controller.ts
-│   │   └── (planned) user.controller.ts, chat.controller.ts
+│   │   ├── chat.controller.ts       # sessions + cited chat responses
+│   │   └── (planned) user.controller.ts
 │   ├── services/                 # business logic and orchestration
 │   │   ├── auth.service.ts       # signup, signin, signout
 │   │   ├── token.service.ts      # JWT denylist (Redis) for signout
@@ -39,10 +41,13 @@ chat-with-github/
 │   │   ├── clone.service.ts      # repo-<cryptoId> dirs + shallow git clone
 │   │   ├── repo-file.service.ts  # recursive source-file walk + metadata
 │   │   ├── chunk.service.ts      # line-aware chunking + content hashes
-│   │   ├── embedding.service.ts  # Gemini document embeddings (batched)
-│   │   ├── vector.service.ts     # per-repo Pinecone index/vector upsert + delete
+│   │   ├── embedding.service.ts  # Gemini document + query embeddings (batched)
+│   │   ├── vector.service.ts     # per-repo Pinecone index/vector upsert, query, delete
 │   │   ├── indexing.service.ts   # clone -> load -> chunk -> embed -> upsert orchestrator
-│   │   └── (planned) user.service.ts, retrieval.service.ts, rag.service.ts, chat.service.ts
+│   │   ├── retrieval.service.ts    # query embedding, top-K, threshold, ranking
+│   │   ├── rag.service.ts          # prompt assembly, citations, token budget
+│   │   ├── chat.service.ts         # sessions, Gemini answers, persistence
+│   │   └── (planned) user.service.ts
 │   ├── middleware/               # cross-cutting request/response concerns
 │   │   ├── auth.middleware.ts
 │   │   ├── validate.middleware.ts
@@ -54,7 +59,8 @@ chat-with-github/
 │   ├── validation/               # Zod schemas for body/params/query
 │   │   ├── auth.validation.ts
 │   │   ├── repository.validation.ts
-│   │   └── (planned) chat.validation.ts, common.validation.ts
+│   │   ├── chat.validation.ts       # session create/ask + pagination schemas
+│   │   └── (planned) common.validation.ts
 │   ├── models/                   # Mongoose models (one file per collection)
 │   │   ├── user.model.ts
 │   │   ├── repo-workspace.model.ts  # repo document + sync state (repo_workspaces)
@@ -71,7 +77,7 @@ chat-with-github/
 │   │   ├── repo-index-name.ts    # Pinecone-safe <repoName>-<cryptoId> name builder
 │   │   ├── retry.ts              # exponential backoff + jitter for idempotent calls
 │   │   ├── timeout.ts            # Promise timeout wrapper for provider calls
-│   │   ├── trace.ts              # labeled step/detail logs for request + indexing traces
+│   │   ├── trace.ts              # labeled step/detail logs for request + pipeline traces
 │   │   └── (planned) redact.ts
 │   ├── constants/                # fixed values
 │   │   ├── http-status.ts
@@ -83,7 +89,7 @@ chat-with-github/
 │   │   ├── auth.types.ts
 │   │   ├── repo.types.ts         # repo/index DTOs, source-file + chunk types
 │   │   ├── express.d.ts
-│   │   └── (planned) chat.types.ts, vector.types.ts
+│   │   └── chat.types.ts          # sessions, messages, sources, retrieval DTOs
 │   └── docs/                     # API documentation
 │       └── openapi.ts            # OpenAPI 3 document served by Swagger UI
 ├── logs/                         # local dev trace files (gitignored, append-only)
@@ -102,6 +108,7 @@ chat-with-github/
 ├── claude.md
 ├── build.md
 ├── architecture.md
+├── phase2.md
 └── structure.md
 ```
 
@@ -133,8 +140,8 @@ Rules:
 | `auth.routes.ts` (now)      | `/auth/signup`, `/auth/signin`, `/auth/signout`. |
 | `repository.routes.ts` (now)| `/repos` connect/list/detail/status/sync/delete. |
 | `health.routes.ts` (now)    | `GET /health`.                                |
+| `chat.routes.ts` (now)      | `/repos/:id/sessions`, `/sessions/:id/messages`. |
 | `user.routes.ts` (planned)  | `/users/*`.                                   |
-| `chat.routes.ts` (planned)  | `/repos/:id/sessions`, `/sessions/:id/messages`, search. |
 
 Rules: paths + middleware only. No business logic. Auth middleware applied
 here (protected by default; public routes explicit).
@@ -145,8 +152,8 @@ here (protected by default; public routes explicit).
 | --------------------------------- | ------------------------------------------------- |
 | `auth.controller.ts` (now)        | Parse request, call auth service, shape response. |
 | `repository.controller.ts` (now)  | Repo connect/list/detail/status/sync/delete.      |
+| `chat.controller.ts` (now)        | Session/message responses and cited chat answers. |
 | `user.controller.ts` (planned)    | User profile responses.                           |
-| `chat.controller.ts` (planned)    | Conversation + message responses (chat answer).   |
 
 Rules:
 
@@ -165,13 +172,13 @@ Rules:
 | `clone.service.ts` (now)      | `repo-<cryptoId>` dirs, shallow clone, commit SHA, cleanup.        |
 | `repo-file.service.ts` (now)  | Recursive source-file walk, metadata, size/count limits.           |
 | `chunk.service.ts` (now)      | Line-aware chunking + content hashes.                              |
-| `embedding.service.ts` (now)  | Gemini document embeddings, batching, retries, dimension checks.   |
-| `vector.service.ts` (now)     | Per-repo Pinecone index ensure/delete, vector upsert/delete, timeouts, retries. |
+| `embedding.service.ts` (now)  | Gemini document/query embeddings, batching, retries, dimension checks. |
+| `vector.service.ts` (now)     | Per-repo Pinecone index ensure/delete, vector upsert/query/delete, timeouts, retries. |
 | `indexing.service.ts` (now)   | Clone -> load -> chunk -> embed -> upsert -> persist status.       |
+| `retrieval.service.ts` (now)  | Query embedding + top-K + threshold + metadata validation/ranking. |
+| `rag.service.ts` (now)        | Prompt assembly, citations, token budget, context trimming.        |
+| `chat.service.ts` (now)       | Session CRUD, Gemini generation, persistence, recent-message memory.|
 | `user.service.ts` (planned)   | User lookup and profile.                                           |
-| `retrieval.service.ts` (planned) | Query embedding + top-K + threshold + per-repo index selection. |
-| `rag.service.ts` (planned)    | Prompt assembly, token budget, context building.                   |
-| `chat.service.ts` (planned)   | Gemini generation, conversation memory, sources mapping.           |
 
 Rules:
 
@@ -200,7 +207,7 @@ Rules:
 | ------------------------------- | ----------------------------------------------- |
 | `auth.validation.ts` (now)      | signup/signin bodies (strict objects).          |
 | `repository.validation.ts` (now)| repo URL body, repo id params, list pagination. |
-| `chat.validation.ts` (planned)  | session create, ask message, pagination.        |
+| `chat.validation.ts` (now)      | session create, ask message, pagination.        |
 | `common.validation.ts` (planned) | shared pagination/id/objectId schemas.         |
 
 Rules: derive TS types with `z.infer`; strict objects (unknown keys rejected).
@@ -247,7 +254,7 @@ Rules: no imports from services/controllers/routes. Keep generic.
 | `messages.ts` (now)    | User-safe message strings.                             |
 | `redis-keys.ts` (now)  | Redis key prefixes (token denylist, future caches).    |
 | `index.ts` (now)       | Barrel re-export.                                      |
-| `prompts.ts` (planned) | Versioned system prompt + context block templates.     |
+| `prompts.ts` (now)     | Versioned system prompt + not-found/fallback answers.  |
 
 ### `src/types/` — shared types
 
@@ -256,14 +263,13 @@ Rules: no imports from services/controllers/routes. Keep generic.
 | `express.d.ts` (now)       | Augment `Request` with `user` and `requestId`.          |
 | `auth.types.ts` (now)      | JWT payload, user profile, auth result, inputs.         |
 | `repo.types.ts` (now)      | Repo DTOs, GitHub metadata, source files, chunks, status. |
-| `chat.types.ts` (planned)  | Conversation, message, source citation types.           |
-| `vector.types.ts` (planned)| Retrieval result types.                                  |
+| `chat.types.ts` (now)      | Sessions, messages, sources, retrieval and prompt types. |
 
 ### `src/docs/` — API documentation
 
 | File               | Responsibility                                                   |
 | ------------------ | ---------------------------------------------------------------- |
-| `openapi.ts` (now) | OpenAPI 3.0.3 document for health + auth + repo indexing.        |
+| `openapi.ts` (now) | OpenAPI 3.0.3 document for health, auth, repos, sessions, messages. |
 
 Swagger URLs:
 

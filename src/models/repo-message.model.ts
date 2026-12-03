@@ -1,20 +1,9 @@
 import { Schema, model, type HydratedDocument, type Types } from 'mongoose';
+import type { ChatMessageRole, ChatSource, ChatTokenUsage } from '../types/chat.types';
 
-export type RepoMessageRole = 'user' | 'assistant';
-
-export interface RepoMessageSource {
-  repoFullName: string;
-  filePath: string;
-  startLine: number;
-  endLine: number;
-  commitSha?: string;
-  score?: number;
-}
-
-export interface RepoMessageTokenUsage {
-  promptTokens?: number;
-  completionTokens?: number;
-}
+export type RepoMessageRole = ChatMessageRole;
+export type RepoMessageSource = ChatSource;
+export type RepoMessageTokenUsage = ChatTokenUsage;
 
 /**
  * One message inside a repo session. Messages are their own collection so a
@@ -67,7 +56,7 @@ const repoMessageSchema = new Schema<RepoMessage>(
   { timestamps: true, collection: 'repo_messages' },
 );
 
-repoMessageSchema.index({ repoSessionId: 1, createdAt: 1 });
+repoMessageSchema.index({ repoSessionId: 1, createdAt: 1, _id: 1 });
 repoMessageSchema.index({ repoWorkspaceId: 1, userId: 1 });
 repoMessageSchema.index({ userId: 1, createdAt: -1 });
 

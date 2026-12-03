@@ -35,13 +35,16 @@ export const openApiDocument = {
     version: '1.0.0',
     description:
       'RAG backend for chatting with GitHub repositories. ' +
-      'Implemented slices: health, authentication, and repository indexing.',
+      'Implemented slices: health, authentication, repository indexing, ' +
+      'chat sessions, retrieval, and cited answers.',
   },
   servers: [{ url: '/', description: 'Current server' }],
   tags: [
     { name: 'Health', description: 'Service health' },
     { name: 'Auth', description: 'Authentication and session revocation' },
     { name: 'Repositories', description: 'Connect and index GitHub repositories' },
+    { name: 'Sessions', description: 'Create and manage repo chat sessions' },
+    { name: 'Messages', description: 'Ask cited questions and read chat history' },
   ],
   paths: {
     '/health': {
@@ -251,6 +254,133 @@ export const openApiDocument = {
         },
       },
     },
+    [`${apiPrefix}/repos/{repoId}/sessions`]: {
+      post: {
+        tags: ['Sessions'],
+        summary: 'Create a chat session for a repository',
+        description:
+          'Creates a session only when the repository workspace is ready. ' +
+          'Session ownership is checked in the service layer.',
+        operationId: 'createRepoSession',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ $ref: '#/components/parameters/RepoIdParam' }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/CreateRepoSessionRequest' },
+            },
+          },
+        },
+        responses: {
+          '201': successResponse('Chat session created', '#/components/schemas/RepoSession'),
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '401': { $ref: '#/components/responses/Unauthorized' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '409': { $ref: '#/components/responses/RepoNotReady' },
+          '429': { $ref: '#/components/responses/TooManyRequests' },
+          '500': { $ref: '#/components/responses/ServerError' },
+        },
+      },
+      get: {
+        tags: ['Sessions'],
+        summary: 'List chat sessions for a repository',
+        operationId: 'listRepoSessions',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { $ref: '#/components/parameters/RepoIdParam' },
+          { name: 'page', in: 'query', schema: { type: 'integer', minimum: 1, default: 1 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } },
+        ],
+        responses: {
+          '200': successResponse('Repository chat sessions', '#/components/schemas/RepoSessionListData'),
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '401': { $ref: '#/components/responses/Unauthorized' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '500': { $ref: '#/components/responses/ServerError' },
+        },
+      },
+    },
+    [`${apiPrefix}/sessions/{sessionId}`]: {
+      get: {
+        tags: ['Sessions'],
+        summary: 'Get a chat session',
+        operationId: 'getRepoSession',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ $ref: '#/components/parameters/SessionId' }],
+        responses: {
+          '200': successResponse('Chat session', '#/components/schemas/RepoSession'),
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '401': { $ref: '#/components/responses/Unauthorized' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '500': { $ref: '#/components/responses/ServerError' },
+        },
+      },
+      delete: {
+        tags: ['Sessions'],
+        summary: 'Delete a chat session',
+        description: 'Deletes the session and its messages. The repository workspace is unchanged.',
+        operationId: 'deleteRepoSession',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ $ref: '#/components/parameters/SessionId' }],
+        responses: {
+          '204': { description: 'Chat session deleted' },
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '401': { $ref: '#/components/responses/Unauthorized' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '500': { $ref: '#/components/responses/ServerError' },
+        },
+      },
+    },
+    [`${apiPrefix}/sessions/{sessionId}/messages`]: {
+      get: {
+        tags: ['Messages'],
+        summary: 'List messages in a chat session',
+        operationId: 'listSessionMessages',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { $ref: '#/components/parameters/SessionId' },
+          { name: 'page', in: 'query', schema: { type: 'integer', minimum: 1, default: 1 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 50 } },
+        ],
+        responses: {
+          '200': successResponse('Chat messages', '#/components/schemas/ChatMessageListData'),
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '401': { $ref: '#/components/responses/Unauthorized' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '500': { $ref: '#/components/responses/ServerError' },
+        },
+      },
+      post: {
+        tags: ['Messages'],
+        summary: 'Ask a question and get a cited answer',
+        description:
+          'Embeds the question, retrieves chunks from the repository index, ' +
+          'generates a grounded answer, validates citations, and persists both messages. ' +
+          'If no indexed evidence is found, returns a successful not-found answer with no sources.',
+        operationId: 'askRepoQuestion',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ $ref: '#/components/parameters/SessionId' }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': { schema: { $ref: '#/components/schemas/AskQuestionRequest' } },
+          },
+        },
+        responses: {
+          '200': successResponse('Grounded answer with sources', '#/components/schemas/ChatAnswerData'),
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '401': { $ref: '#/components/responses/Unauthorized' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '409': { $ref: '#/components/responses/RepoNotReady' },
+          '429': { $ref: '#/components/responses/TooManyRequests' },
+          '502': { $ref: '#/components/responses/BadGateway' },
+          '503': { $ref: '#/components/responses/ServiceUnavailable' },
+          '500': { $ref: '#/components/responses/ServerError' },
+        },
+      },
+    },
+
   },
   components: {
     securitySchemes: {
@@ -267,6 +397,20 @@ export const openApiDocument = {
         in: 'path',
         required: true,
         description: 'Repo workspace MongoDB ObjectId',
+        schema: { type: 'string', pattern: '^[0-9a-fA-F]{24}$' },
+      },
+      RepoIdParam: {
+        name: 'repoId',
+        in: 'path',
+        required: true,
+        description: 'Repo workspace MongoDB ObjectId',
+        schema: { type: 'string', pattern: '^[0-9a-fA-F]{24}$' },
+      },
+      SessionId: {
+        name: 'sessionId',
+        in: 'path',
+        required: true,
+        description: 'Chat session MongoDB ObjectId',
         schema: { type: 'string', pattern: '^[0-9a-fA-F]{24}$' },
       },
     },
@@ -368,6 +512,96 @@ export const openApiDocument = {
           pagination: { $ref: '#/components/schemas/PaginationMeta' },
         },
       },
+
+      CreateRepoSessionRequest: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['repoSessionName'],
+        properties: {
+          repoSessionName: { type: 'string', minLength: 1, maxLength: 120, example: 'Checkout flow' },
+        },
+      },
+      RepoSession: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', example: '665f0c7b8f1b2c3d4e5f6790' },
+          repoWorkspaceId: { type: 'string', example: '665f0c7b8f1b2c3d4e5f6789' },
+          repoSessionName: { type: 'string', example: 'Checkout flow' },
+          createdAt: { type: 'string', format: 'date-time' },
+          updatedAt: { type: 'string', format: 'date-time' },
+        },
+      },
+      RepoSessionListData: {
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            items: { $ref: '#/components/schemas/RepoSession' },
+          },
+          pagination: { $ref: '#/components/schemas/PaginationMeta' },
+        },
+      },
+      AskQuestionRequest: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['content'],
+        properties: {
+          content: { type: 'string', minLength: 1, maxLength: 4000 },
+        },
+      },
+      ChatTokenUsage: {
+        type: 'object',
+        properties: {
+          promptTokens: { type: 'integer', minimum: 0, example: 3120 },
+          completionTokens: { type: 'integer', minimum: 0, example: 240 },
+        },
+      },
+      ChatSource: {
+        type: 'object',
+        properties: {
+          repoFullName: { type: 'string', example: 'org/payments' },
+          filePath: { type: 'string', example: 'src/webhook.controller.ts' },
+          startLine: { type: 'integer', minimum: 1, example: 40 },
+          endLine: { type: 'integer', minimum: 1, example: 88 },
+          commitSha: { type: 'string', example: 'abc123...' },
+          score: { type: 'number', example: 0.86 },
+        },
+      },
+      ChatMessage: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', example: '665f0c7b8f1b2c3d4e5f6791' },
+          role: { type: 'string', enum: ['user', 'assistant'] },
+          content: { type: 'string' },
+          sources: {
+            type: 'array',
+            items: { $ref: '#/components/schemas/ChatSource' },
+          },
+          tokenUsage: { $ref: '#/components/schemas/ChatTokenUsage' },
+          createdAt: { type: 'string', format: 'date-time' },
+        },
+      },
+      ChatMessageListData: {
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            items: { $ref: '#/components/schemas/ChatMessage' },
+          },
+          pagination: { $ref: '#/components/schemas/PaginationMeta' },
+        },
+      },
+      ChatAnswerData: {
+        type: 'object',
+        properties: {
+          answer: { type: 'string' },
+          sources: {
+            type: 'array',
+            items: { $ref: '#/components/schemas/ChatSource' },
+          },
+          tokenUsage: { $ref: '#/components/schemas/ChatTokenUsage' },
+        },
+      },
       ErrorEnvelope: {
         type: 'object',
         properties: {
@@ -389,9 +623,10 @@ export const openApiDocument = {
       Unauthorized: errorResponse('Missing, invalid, expired, or revoked token'),
       NotFound: errorResponse('Resource not found or not owned by the caller'),
       Conflict: errorResponse('Duplicate email/repository or a sync is already running'),
+      RepoNotReady: errorResponse('Repository is not ready for chat; wait for indexing or re-sync'),
       UnprocessableEntity: errorResponse('Repository exceeds indexing limits'),
       TooManyRequests: errorResponse('Rate limit exceeded'),
-      BadGateway: errorResponse('GitHub, embedding, or vector store failure'),
+      BadGateway: errorResponse('GitHub, embedding, retrieval, or chat generation failure'),
       ServiceUnavailable: errorResponse('A required provider is not configured'),
       ServerError: errorResponse('Internal server error'),
     },

@@ -20,7 +20,7 @@ session and asks questions about that repository:
      clone -> load -> chunk -> embed -> store vectors -> status ready
 4. Create a repo session                    POST /api/v1/repos/:id/sessions
 5. Ask questions                            POST /api/v1/sessions/:id/messages
-6. Query phase (per question)               (planned)
+6. Query phase (per question)               (implemented)
      question -> vector -> top-K chunks -> context -> LLM -> answer + sources
 7. Follow-up questions use session memory + the same repo index
 ```
@@ -169,7 +169,7 @@ The query phase in section 6 runs and returns:
 
 ### Step 6 — Follow-ups
 
-Recent messages + a rolling summary are loaded into the prompt (token budget
+Recent messages are loaded into the prompt (token budget
 in section 6.4), so "and where is that called from?" works without repeating
 the repository name.
 
@@ -265,7 +265,8 @@ question
   |
   v
 [2] Load session memory
-      rolling summary + last N messages, fitted to a token budget
+      last N messages, fitted to a token budget
+      (rolling summary is deferred; Redis cache is not used)
   |
   v
 [3] Embed the question
@@ -274,7 +275,7 @@ question
   v
 [4] Retrieve from Pinecone
       top-K = 10 (RETRIEVAL_TOP_K)
-      score >= threshold (RETRIEVAL_SCORE_THRESHOLD), e.g. 0.7
+      score >= threshold (RETRIEVAL_SCORE_THRESHOLD, default 0.55)
       target the dedicated index of each session workspace
       (ownership verified first; optional language/filePath filters)
   |
@@ -313,7 +314,7 @@ answer + citations
 | Setting | Default | Env var |
 | ------- | ------- | ------- |
 | Top-K chunks | 10 | `RETRIEVAL_TOP_K` |
-| Minimum score | 0.7 | `RETRIEVAL_SCORE_THRESHOLD` |
+| Minimum score | 0.55 | `RETRIEVAL_SCORE_THRESHOLD` |
 | Conversation window | 10 messages | `CHAT_HISTORY_WINDOW` |
 | Output reserve | 1500 tokens | `MAX_OUTPUT_TOKENS` |
 
@@ -329,7 +330,7 @@ answer + citations
 +---------------------+  fixed, never trimmed (rules + citations format)
 | System prompt       |
 +---------------------+
-| Conversation memory |  summary + recent window (trim oldest first)
+| Conversation memory |  recent window (trim oldest first; summary later)
 +---------------------+
 | Retrieved context   |  10 chunks max, drop lowest scores first
 +---------------------+
@@ -356,7 +357,7 @@ Full request/response schemas live in `src/docs/openapi.ts` (Swagger UI).
 | POST | `/api/v1/repos/:id/sync` | Re-sync (idempotent, per-repo lock) |
 | DELETE | `/api/v1/repos/:id` | Delete repo + its vectors |
 
-### Query API (phase 2, planned)
+### Query API (phase 2, implemented)
 
 | Method | Path | Purpose |
 | ------ | ---- | ------- |
@@ -410,8 +411,10 @@ Isolation rules:
 | Auth (signup/signin/signout, JWT, Redis denylist, Swagger) | Implemented |
 | Repo models (`repo_workspaces`, `repo_sessions`, `repo_messages`) | Implemented |
 | Repo connect + indexing pipeline (clone/load/chunk/embed/upsert) | Implemented |
-| Vector retrieval + context building | Planned |
-| Conversations, messages, memory | Planned |
+| Vector retrieval + context building | Implemented |
+| Conversations, messages, recent-window memory | Implemented |
+| Citation validation + fail-closed not-found path | Implemented |
+| Rolling summary + Redis context cache | Planned |
 | Multi-repo scoping | Planned |
 
 See `build.md` milestones M2–M6 for the delivery order and acceptance
@@ -473,3 +476,271 @@ found rather than guess.
 - Executing repository code.
 - Incremental/webhook sync (future optimization, same pipeline).
 - Cross-encoder reranking (possible retrieval improvement later).
+
+---
+
+## 14. Phase 2 flows (implemented)
+
+This section is the runtime companion to sections 4–7: one flow per query API,
+matching the code in `chat.routes.ts`, `chat.controller.ts`, `chat.service.ts`,
+`retrieval.service.ts`, and `rag.service.ts`.
+
+### 14.1 Common request pipeline
+
+```text
+request
+  -> request id + trace middleware
+  -> auth middleware                 (JWT verified, user attached)
+  -> AI rate limiter                (session create + ask only)
+  -> Zod validation                 (params, query, body; unknown keys rejected)
+  -> controller                     (thin parse + service call + envelope)
+  -> service                        (ownership + business logic)
+  -> response                       ({ success, data } or safe error)
+```
+
+Ownership failures return `404`, not `403`, so a caller cannot probe whether
+another user's session or workspace exists. Client-supplied user ids are never
+trusted; the user id comes from the verified token.
+
+### 14.2 Create session
+
+`POST /api/v1/repos/:repoId/sessions`
+
+```text
+validate repoId + { repoSessionName: 1..120 chars }
+  -> load workspace by { _id: repoId, userId }
+       missing/not owned -> 404 REPO_NOT_FOUND
+  -> require workspace.status === 'ready'
+       otherwise -> 409 REPO_NOT_READY
+  -> insert repo_sessions { userId, repoWorkspaceId, repoSessionName }
+  -> return 201 { id, repoWorkspaceId, repoSessionName, createdAt, updatedAt }
+```
+
+Trace: `SESSION-1` -> `SESSION-2`.
+
+### 14.3 List sessions
+
+`GET /api/v1/repos/:repoId/sessions?page=1&limit=20`
+
+```text
+validate repoId + pagination (limit max 50, default 20)
+  -> load owned workspace
+       missing/not owned -> 404 REPO_NOT_FOUND
+  -> query repo_sessions by { userId, repoWorkspaceId }
+       sort { updatedAt: -1, _id: -1 }
+       skip/limit + countDocuments
+  -> return { items, pagination }
+```
+
+The session list is newest-activity-first. The index
+`{ userId, repoWorkspaceId, updatedAt: -1 }` covers this query.
+Trace: `SESSION-3` -> `SESSION-4`.
+
+### 14.4 Get session
+
+`GET /api/v1/sessions/:sessionId`
+
+```text
+validate sessionId as ObjectId
+  -> find repo_sessions by { _id: sessionId, userId }
+       missing/not owned -> 404 SESSION_NOT_FOUND
+  -> return the session summary
+```
+
+Trace: `SESSION-5`.
+
+### 14.5 List messages
+
+`GET /api/v1/sessions/:sessionId/messages?page=1&limit=50`
+
+```text
+validate sessionId + pagination (limit max 50, default 50)
+  -> load owned session
+       missing/not owned -> 404 SESSION_NOT_FOUND
+  -> query repo_messages by { repoSessionId, userId }
+       sort { createdAt: 1, _id: 1 }       (chronological)
+       skip/limit + countDocuments
+  -> return { items, pagination }
+```
+
+Assistant messages include `sources` and `tokenUsage` when present. User
+messages contain only content. The index `{ repoSessionId, createdAt, _id }`
+covers this query.
+Trace: `MSG-1`.
+
+### 14.6 Ask a question
+
+`POST /api/v1/sessions/:sessionId/messages` with `{ "content": "..." }`
+
+This is the main Phase 2 flow.
+
+```text
+validate sessionId + { content: 1..4000 chars }
+  -> load owned session
+       missing/not owned -> 404 SESSION_NOT_FOUND
+  -> load owned workspace from session.repoWorkspaceId
+       missing/not owned -> 404 REPO_NOT_FOUND
+  -> require workspace.status === 'ready'
+       otherwise -> 409 REPO_NOT_READY
+  -> resolve index name
+       workspace.pineconeIndexName, or rebuild from repoFullName + repoCryptoId
+  -> load recent history
+       last CHAT_HISTORY_WINDOW messages (default 10), oldest -> newest
+```
+
+#### Retrieval
+
+```text
+embed question with RETRIEVAL_QUERY
+  -> Pinecone query against the session workspace's dedicated index
+       topK = RETRIEVAL_TOP_K (default 10)
+       include metadata, no vector values
+  -> for each match:
+       score < RETRIEVAL_SCORE_THRESHOLD (default 0.55) -> drop
+       invalid metadata                                  -> drop + warn
+       duplicate repo/file/line-range                    -> keep highest score
+  -> sort descending by score, cap at topK
+```
+
+If Pinecone reports the index missing, the API returns
+`409 REPO_INDEX_UNAVAILABLE` and asks the caller to re-sync. If no match
+survives filtering:
+
+```text
+build deterministic not-found answer
+  -> persist user message + assistant message (sources empty, zero token usage)
+  -> return { answer, sources: [], tokenUsage: { 0, 0 } }
+  -> no Gemini call
+```
+
+Trace: `CHAT-1` -> `RET-1` -> `EMB-1..5` -> `RET-2` -> `VEC-12/13` -> `RET-3`
+-> `CHAT-2` (or `CHAT-2` not-found).
+
+#### Prompt assembly
+
+```text
+input budget = CHAT_MAX_INPUT_TOKENS - MAX_OUTPUT_TOKENS
+             = 12000 - 1500 = 10500 by default
+
+build:
+  system prompt (query-v1, fixed, never trimmed)
+  recent history turns
+  current user turn:
+      <untrusted_repository_context>
+        [1] repo/path#Lstart-Lend (score)
+        <code>
+        ...
+      </untrusted_repository_context>
+      Question: ...
+
+if over budget:
+  trim history oldest-first
+  then drop lowest-scoring context blocks
+  never trim the system prompt
+  if it still does not fit -> 400 PROMPT_TOO_LARGE
+```
+
+Only the sources that remain in the prompt are returned, and they are numbered
+in prompt order. Retrieved code stays inside the delimited untrusted-data
+block, never in the system instruction.
+
+Trace: `RAG-1`.
+
+#### Generation and validation
+
+```text
+call Gemini
+  model       = GEMINI_CHAT_MODEL (default gemini-3.5-flash-lite)
+  temperature = CHAT_TEMPERATURE (default 0.2)
+  max output  = MAX_OUTPUT_TOKENS (default 1500)
+  timeout     = GEMINI_TIMEOUT_MS (default 30s)
+  retries     = 2 attempts for 429/5xx/network errors
+
+validate answer citations:
+  every [n] must satisfy 1 <= n <= sources.length
+  at least one citation is required
+
+if invalid or missing citations:
+  replace answer with a safe fallback
+  return sources: []
+  still persist the fallback exchange
+
+if generation fails:
+  return 502 CHAT_ERROR
+  persist nothing
+```
+
+Trace: `GEN-1` -> `GEN-2` (success) or `GEN-3` (invalid citations) /
+`GEN-ERR` + `E`.
+
+#### Persistence and response
+
+```text
+persist only after retrieval/generation succeeds:
+  re-check session still exists and is owned
+       gone -> 404 SESSION_NOT_FOUND
+  insert user + assistant messages ordered
+  update session updatedAt (list ordering)
+       if the session disappeared between check and update:
+         delete the inserted messages and return 404
+
+return 200 { answer, sources[], tokenUsage }
+```
+
+Assistant sources contain `repoFullName`, `filePath`, `startLine`, `endLine`,
+`commitSha`, and `score`. Token usage is the provider metadata when available.
+Trace: `MSG-2` -> response `Z`.
+
+### 14.7 Delete session
+
+`DELETE /api/v1/sessions/:sessionId`
+
+```text
+validate sessionId
+  -> load owned session
+       missing/not owned -> 404 SESSION_NOT_FOUND
+  -> delete repo_messages by { repoSessionId, userId }
+  -> delete repo_session by { _id, userId }
+  -> return 204 with no body
+```
+
+The repository workspace, its Pinecone index, and its vectors are not touched.
+Trace: `SESSION-6` -> `SESSION-7`.
+
+### 14.8 Query API status and errors
+
+| Condition | Status | Code |
+| --- | --- | --- |
+| Invalid id/body/query | 400 | `VALIDATION_ERROR` |
+| Missing/invalid/revoked token | 401 | auth error |
+| Session/workspace missing or not owned | 404 | `SESSION_NOT_FOUND` / `REPO_NOT_FOUND` |
+| Workspace not `ready` | 409 | `REPO_NOT_READY` |
+| Pinecone index missing | 409 | `REPO_INDEX_UNAVAILABLE` |
+| Prompt cannot fit the input budget | 400 | `PROMPT_TOO_LARGE` |
+| Embedding provider failure | 502 | `EMBEDDING_ERROR` |
+| Pinecone query failure | 502 | `VECTOR_STORE_ERROR` |
+| Missing Gemini/Pinecone config | 503 | `SERVICE_UNAVAILABLE` |
+| Gemini failure or unusable output | 502 | `CHAT_ERROR` |
+| AI limiter exceeded | 429 | `RATE_LIMITED` |
+| Session deleted successfully | 204 | — |
+
+### 14.9 Logging and observability
+
+Phase 2 traces never log full prompts, retrieved source code, question text, or
+answer text at `info`:
+
+- `SESSION-1..7`: create/list/get/delete lifecycle and counts.
+- `CHAT-1..2`: question length, source count, token usage, not-found outcome.
+- `RET-1..3`: index name, topK, threshold, raw/usable/below-threshold counts,
+  duration.
+- `EMB-1..5`: embedding model, task type, batch size, dimension, duration.
+- `VEC-12/13/ERR`: index query start/completion and missing-index failure.
+- `RAG-1`: prompt version, source count, history count, estimated tokens,
+  budget.
+- `GEN-1..3` / `GEN-ERR`: model, source count, token usage, duration, provider
+  error name/status.
+- `MSG-1..2`: message list counts and persisted exchange counts.
+
+`commitSha` is stored on every source so citations remain verifiable after a
+re-sync. Re-sync replaces vectors, so old citations are detectable by comparing
+the source commit to the workspace's current `commitSha`.

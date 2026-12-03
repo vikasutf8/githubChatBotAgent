@@ -18,6 +18,12 @@ export type ChunkVectorRecord = {
   metadata: RecordMetadata;
 };
 
+export type RepoVectorMatch = {
+  id: string;
+  score: number;
+  metadata?: RecordMetadata;
+};
+
 let pineconeClient: Pinecone | null = null;
 const indexClientByName = new Map<string, ReturnType<Pinecone['index']>>();
 const indexReadyByName = new Map<string, Promise<void>>();
@@ -323,4 +329,89 @@ export async function deleteRepoIndex(indexName: string): Promise<void> {
   indexClientByName.delete(indexName);
   indexReadyByName.delete(indexName);
   traceStep('VEC-11', 'repository Pinecone index deleted', { indexName });
+}
+
+
+/**
+ * Queries one repository's dedicated index for the most similar chunks.
+ * Reads are safe to retry; a missing index means the workspace needs a re-sync
+ * rather than a provider outage.
+ *
+ * @throws ApiError 409 when the index does not exist, 502 on provider failure
+ */
+export async function queryRepoVectors(
+  indexName: string,
+  queryVector: number[],
+  topK: number,
+): Promise<RepoVectorMatch[]> {
+  const index = getPineconeIndex(indexName);
+  const startedAt = Date.now();
+
+  traceStep('VEC-12', 'querying repository vectors', {
+    indexName,
+    topK,
+  });
+
+  try {
+    const response = await retryWithBackoff(
+      () =>
+        withTimeout(
+          index.query({
+            vector: queryVector,
+            topK,
+            includeMetadata: true,
+            includeValues: false,
+          }),
+          env.PINECONE_TIMEOUT_MS,
+        ),
+      {
+        attempts: 3,
+        shouldRetry: (error) => !(error instanceof Errors.PineconeNotFoundError),
+      },
+    );
+
+    const matches = response.matches.map((match) => ({
+      id: match.id,
+      score: typeof match.score === 'number' ? match.score : 0,
+      ...(match.metadata !== undefined ? { metadata: match.metadata } : {}),
+    }));
+
+    traceStep('VEC-13', 'repository vector query completed', {
+      indexName,
+      matchCount: matches.length,
+      durationMs: Date.now() - startedAt,
+    });
+
+    return matches;
+  } catch (error) {
+    if (error instanceof Errors.PineconeNotFoundError) {
+      traceStep('VEC-ERR', 'repository index not found for query', { indexName });
+      throw new ApiError(
+        HTTP_STATUS.CONFLICT,
+        ERROR_CODES.REPO_INDEX_UNAVAILABLE,
+        MESSAGES.REPO_INDEX_UNAVAILABLE,
+      );
+    }
+
+    if (error instanceof ApiError) {
+      throw error;
+    }
+
+    logger.warn(
+      {
+        indexName,
+        topK,
+        durationMs: Date.now() - startedAt,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+        err: error,
+      },
+      'Pinecone vector query failed',
+    );
+    traceStep('VEC-ERR', 'repository vector query failed', {
+      indexName,
+      topK,
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    });
+    throw vectorStoreFailure();
+  }
 }

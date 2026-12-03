@@ -3,8 +3,7 @@
 **A grounded RAG backend for asking questions about real repositories.**
 
 Connect a GitHub repository, let the API clone and index it into a per-repo
-Pinecone index, then (next milestone) ask questions and get answers with
-file/line citations.
+Pinecone index, then ask questions and get answers with file/line citations.
 
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -29,8 +28,8 @@ This backend turns source code into a searchable, cited knowledge base:
 3. **Retrieve** relevant code chunks for a question.
 4. **Answer** with grounded, source-cited responses.
 
-The project is being built in milestones. Repository ingestion is complete and
-verified end-to-end; retrieval and chat are the next milestone.
+The project is being built in milestones. Repository ingestion and the
+single-repo query phase are complete and verified end-to-end.
 
 ---
 
@@ -43,6 +42,10 @@ verified end-to-end; retrieval and chat are the next milestone.
 | Ingestion | Done | Shallow clone, filtered file walk, line-aware chunking, content hashes |
 | Embeddings | Done | `gemini-embedding-001`, batched, retry/backoff, 768 dimensions |
 | Vector storage | Done | One dedicated Pinecone index per repo: `<repoName>-<cryptoId>` |
+| Retrieval | Done | Query-task embeddings, top-K, score threshold, metadata validation, dedupe |
+| Chat sessions | Done | Create/list/get/delete, owner-only access, paginated messages |
+| Grounded answers | Done | Gemini answers, inline citations, source validation, fail-closed not-found path |
+| Memory + budget | Done | Recent-message window and explicit input/output token budget |
 | Background sync | Done | Non-blocking indexing, status lifecycle, heartbeat-refreshed sync lock |
 | Re-sync | Done | Allows retry after failure; refreshes vectors idempotently |
 | Delete | Done | Cascade delete of index, sessions, messages, workspace, clone directory |
@@ -54,14 +57,14 @@ verified end-to-end; retrieval and chat are the next milestone.
 
 ### Planned next
 
-- Retrieval service: query embedding, top-K, score threshold, metadata filters
-- Repo sessions and messages
-- Gemini chat answers with inline citations
-- Conversation memory and token budgeting
-- Multi-repo sessions
+- Rolling summary for long conversations and optional Redis context cache
+- Multi-repo sessions and cross-repo retrieval
+- Streaming responses and citation previews
+- Automated test suite
 
-> There are no chat or retrieval endpoints yet. The current API is
-> authentication + repository ingestion.
+> Query endpoints are implemented and smoke-tested against a real indexed
+> repository. The recent-message window is the current memory strategy; rolling
+> summaries are deferred.
 
 ---
 
@@ -102,6 +105,25 @@ Connect repo
 Failures mark the workspace `failed` with a safe error message and release the
 lock. Re-sync can be triggered without recreating the workspace.
 
+### Query pipeline
+
+```text
+Create session
+  -> POST /api/v1/repos/:id/sessions (owner + workspace ready)
+  -> POST /api/v1/sessions/:id/messages { content }
+  -> embed question with RETRIEVAL_QUERY
+  -> query the repo's Pinecone index (top-K + score threshold)
+  -> validate metadata, dedupe, rank
+  -> build numbered code context within the token budget
+  -> ask Gemini to answer only from that context
+  -> validate citations (fail closed if invalid)
+  -> persist user + assistant messages
+  -> return answer, structured sources, and token usage
+```
+
+If no chunk clears the threshold, or the answer has no valid citation, the API
+returns a grounded "not found in the indexed code" response instead of guessing.
+
 ### Vector design
 
 - One Pinecone index per repository.
@@ -123,7 +145,8 @@ lock. Re-sync can be triggered without recreating the workspace.
 | Auth | JWT access tokens, bcrypt, Redis denylist |
 | Database | MongoDB 7 + Mongoose |
 | Cache / revocation | Redis 7 |
-| LLM / embeddings | Google Gemini (`gemini-embedding-001`) |
+| Chat LLM | Google Gemini (`gemini-3.5-flash-lite`, configurable) |
+| Embeddings | Google Gemini (`gemini-embedding-001`, document and query tasks) |
 | Vector DB | Pinecone |
 | AI utilities | LangChain text splitters |
 | Validation | Zod |
@@ -150,6 +173,12 @@ Interactive docs: `http://localhost:3000/api-docs`
 | `GET` | `/api/v1/repos/:id/status` | Yes | Poll indexing status |
 | `POST` | `/api/v1/repos/:id/sync` | Yes | Re-index a repository |
 | `DELETE` | `/api/v1/repos/:id` | Yes | Delete workspace, index, sessions, messages |
+| `POST` | `/api/v1/repos/:id/sessions` | Yes | Create a chat session for one repo |
+| `GET` | `/api/v1/repos/:id/sessions` | Yes | List a repo's sessions (paginated) |
+| `GET` | `/api/v1/sessions/:id` | Yes | Get a session (owner only) |
+| `DELETE` | `/api/v1/sessions/:id` | Yes | Delete a session and its messages |
+| `GET` | `/api/v1/sessions/:id/messages` | Yes | List messages (paginated) |
+| `POST` | `/api/v1/sessions/:id/messages` | Yes | Ask a question, get a cited answer |
 
 All protected routes require:
 
@@ -197,7 +226,23 @@ curl -X POST http://localhost:3000/api/v1/repos \
 # 4. Poll indexing status (replace <workspace-id>)
 curl http://localhost:3000/api/v1/repos/<workspace-id>/status \
   -H "Authorization: Bearer $TOKEN"
+
+# 5. Create a chat session after status is ready
+curl -X POST http://localhost:3000/api/v1/repos/<workspace-id>/sessions \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"repoSessionName":"Architecture questions"}'
+
+# 6. Ask a question (replace <session-id>)
+curl -X POST http://localhost:3000/api/v1/sessions/<session-id>/messages \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"How does authentication work?"}'
 ```
+
+The answer includes `sources[]` with repository, path, line range, commit SHA,
+and score. Answers without valid evidence return the not-found response and no
+sources.
 
 Status lifecycle:
 
@@ -302,9 +347,16 @@ list lives in [`.env.example`](./.env.example).
 | `JWT_ACCESS_SECRET` | JWT signing secret, minimum 32 chars |
 | `GITHUB_TOKEN` | Optional GitHub token |
 | `GEMINI_API_KEY` | Gemini API key |
+| `GEMINI_CHAT_MODEL` | Answer model; defaults to `gemini-3.5-flash-lite` |
 | `GEMINI_EMBEDDING_MODEL` | Defaults to `gemini-embedding-001` |
 | `PINECONE_API_KEY` | Pinecone API key |
 | `EMBEDDING_DIMENSION` | Defaults to `768`; must match Pinecone |
+| `RETRIEVAL_TOP_K` | Retrieved chunk cap; defaults to 10 |
+| `RETRIEVAL_SCORE_THRESHOLD` | Minimum cosine score; defaults to 0.55 |
+| `CHAT_HISTORY_WINDOW` | Recent messages included in prompts; defaults to 10 |
+| `CHAT_MAX_INPUT_TOKENS` | Prompt input budget; defaults to 12000 |
+| `MAX_OUTPUT_TOKENS` | Reserved answer budget; defaults to 1500 |
+| `CHAT_TEMPERATURE` | Generation temperature; defaults to 0.2 |
 | `MAX_REPO_SIZE_BYTES` | Repository size cap |
 | `MAX_FILES_PER_REPO` | File count cap |
 | `MAX_CHUNKS_PER_REPO` | Chunk count cap |
@@ -323,7 +375,7 @@ src/
 ├── config/         # validated env, MongoDB, Redis, pino logger
 ├── routes/         # URL definitions + middleware attachment
 ├── controllers/    # thin request/response adapters
-├── services/       # auth, GitHub, clone, chunk, embed, vector, indexing
+├── services/       # auth, repo/indexing, retrieval, RAG, chat
 ├── models/         # Mongoose models
 ├── middleware/     # auth, validation, rate limits, tracing, errors
 ├── validation/     # Zod schemas
@@ -363,8 +415,8 @@ logs/app-<timestamp>-<pid>.log
 - Secrets must never be logged; SDK clients are never printed.
 
 Trace groups include `A` request, `V` validation, `AUTH`, `GH`, `CLONE`,
-`IDX`, `FILES`, `EMB`, `VEC`, `REPO`, `SYNC`, `DELETE`, `Z` response, and `E`
-failure.
+`IDX`, `FILES`, `EMB`, `VEC`, `RET`, `RAG`, `GEN`, `CHAT`, `SESSION`, `REPO`,
+`SYNC`, `DELETE`, `Z` response, and `E` failure.
 
 ---
 
@@ -377,6 +429,8 @@ failure.
 - All request bodies, params, and queries are validated with Zod.
 - Rate limits apply globally, to auth, and to AI-triggering endpoints.
 - Secret files (`.env*`, keys, credentials) are denied during ingestion.
+- Retrieved repository text is treated as untrusted data inside a delimited
+  context block, never as instructions (prompt-injection defense).
 - `.env`, `logs/`, clones, build output, and dependencies are gitignored.
 - Logs redact authorization headers, cookies, passwords, tokens, and API keys.
 
@@ -386,12 +440,17 @@ If an API key is ever exposed, rotate it immediately.
 
 ## Current limitations
 
-- Chat, retrieval, and citations are not implemented yet.
+- The memory strategy is the recent-message window; rolling summaries and
+  Redis session caching are not implemented yet.
+- Sessions are single-repository; multi-repo and cross-repo retrieval are not
+  supported yet.
+- Responses are non-streaming.
 - Automated tests are intentionally deferred; typecheck, lint, build, and
-  manual end-to-end sync checks are used.
+  manual end-to-end checks are used.
 - Index creation is per repository, so Pinecone project index limits apply.
 - Private repositories require `GITHUB_TOKEN`.
-- Retrieval prompt-injection defenses will land with the chat milestone.
+- `gemini-3.5-flash-lite` is the default because the newer `gemini-3.8-flash`
+  was rate-limited during verification; switch via `GEMINI_CHAT_MODEL`.
 
 ---
 
@@ -401,6 +460,7 @@ If an API key is ever exposed, rotate it immediately.
 - [`build.md`](./build.md) — architecture and build plan
 - [`architecture.md`](./architecture.md) — session flow and RAG design
 - [`structure.md`](./structure.md) — folder and layer responsibilities
+- [`phase2.md`](./phase2.md) — query-phase design, decisions, and verification
 - [`claude.md`](./claude.md) — engineering playbook and review checklist
 
 ---
@@ -413,8 +473,9 @@ If an API key is ever exposed, rotate it immediately.
 - [x] Per-repo Pinecone indexes
 - [x] Background sync, retry, and delete cascade
 - [x] Structured tracing and local log files
-- [ ] Retrieval and cited chat answers
-- [ ] Repo sessions and message history
-- [ ] Conversation memory and token budgeting
+- [x] Retrieval and cited chat answers
+- [x] Repo sessions and message history
+- [x] Recent-message memory and token budgeting
+- [ ] Rolling summaries and Redis context cache
 - [ ] Multi-repo sessions
 - [ ] Automated test suite
