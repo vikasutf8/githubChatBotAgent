@@ -109,6 +109,7 @@ chat-with-github/
 ├── build.md
 ├── architecture.md
 ├── phase2.md
+├── scope.md
 └── structure.md
 ```
 

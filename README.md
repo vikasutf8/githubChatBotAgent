@@ -28,8 +28,8 @@ This backend turns source code into a searchable, cited knowledge base:
 3. **Retrieve** relevant code chunks for a question.
 4. **Answer** with grounded, source-cited responses.
 
-The project is being built in milestones. Repository ingestion and the
-single-repo query phase are complete and verified end-to-end.
+The project is being built in milestones. Repository ingestion and the core
+single-repo query phase are complete and smoke-tested end-to-end.
 
 ---
 
@@ -57,6 +57,9 @@ single-repo query phase are complete and verified end-to-end.
 
 ### Planned next
 
+- New-chat endpoint: create a session on the first message automatically
+- LLM-generated session titles after the first answer
+- Global all-chats endpoint for a ChatGPT-style sidebar
 - Rolling summary for long conversations and optional Redis context cache
 - Multi-repo sessions and cross-repo retrieval
 - Streaming responses and citation previews
@@ -64,7 +67,8 @@ single-repo query phase are complete and verified end-to-end.
 
 > Query endpoints are implemented and smoke-tested against a real indexed
 > repository. The recent-message window is the current memory strategy; rolling
-> summaries are deferred.
+> summaries are deferred. Session creation and naming are still manual until
+> the new-chat flow lands.
 
 ---
 
@@ -440,6 +444,12 @@ If an API key is ever exposed, rotate it immediately.
 
 ## Current limitations
 
+- The user must create a session manually and provide `repoSessionName` before
+  asking the first question; there is no automatic new-chat flow yet.
+- Session titles are user-supplied; LLM-generated titles are planned.
+- There is no global all-chats endpoint for a sidebar; sessions are listed per
+  repository.
+- There is no frontend in this repository; the API is backend-only.
 - The memory strategy is the recent-message window; rolling summaries and
   Redis session caching are not implemented yet.
 - Sessions are single-repository; multi-repo and cross-repo retrieval are not
@@ -461,6 +471,7 @@ If an API key is ever exposed, rotate it immediately.
 - [`architecture.md`](./architecture.md) — session flow and RAG design
 - [`structure.md`](./structure.md) — folder and layer responsibilities
 - [`phase2.md`](./phase2.md) — query-phase design, decisions, and verification
+- [`scope.md`](./scope.md) — completed scope, limitations, and future roadmap
 - [`claude.md`](./claude.md) — engineering playbook and review checklist
 
 ---
@@ -476,6 +487,10 @@ If an API key is ever exposed, rotate it immediately.
 - [x] Retrieval and cited chat answers
 - [x] Repo sessions and message history
 - [x] Recent-message memory and token budgeting
+- [ ] Auto-create session on first message
+- [ ] LLM-generated session titles
+- [ ] Global chat-list endpoint for a sidebar
 - [ ] Rolling summaries and Redis context cache
 - [ ] Multi-repo sessions
+- [ ] Frontend (separate project)
 - [ ] Automated test suite
