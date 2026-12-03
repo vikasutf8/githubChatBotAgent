@@ -1,0 +1,27 @@
+export const MESSAGES = {
+  VALIDATION_FAILED: 'Request validation failed',
+  AUTH_REQUIRED: 'Authentication is required',
+  INVALID_CREDENTIALS: 'Invalid email or password',
+  TOKEN_INVALID: 'Invalid access token',
+  TOKEN_EXPIRED: 'Access token has expired',
+  TOKEN_REVOKED: 'Access token has been revoked',
+  EMAIL_ALREADY_EXISTS: 'An account with this email already exists',
+  SIGNED_OUT: 'Signed out successfully',
+  ROUTE_NOT_FOUND: 'Route not found',
+  RATE_LIMITED: 'Too many requests, please try again later',
+  INTERNAL_ERROR: 'Internal server error',
+  INVALID_REPO_URL: 'Provide a GitHub repository as owner/repo or a github.com URL',
+  REPO_NOT_FOUND: 'Repository not found or not accessible',
+  REPO_ALREADY_CONNECTED: 'This repository is already connected',
+  REPO_TOO_LARGE: 'Repository exceeds the indexing limits',
+  NO_INDEXABLE_FILES: 'No indexable source files were found in this repository',
+  SYNC_IN_PROGRESS: 'This repository is already being indexed',
+  SYNC_FAILED: 'Repository indexing failed',
+  GITHUB_ERROR: 'GitHub request failed',
+  EMBEDDING_ERROR: 'Embedding generation failed',
+  VECTOR_STORE_ERROR: 'Vector store operation failed',
+  SERVICE_UNAVAILABLE: 'A required service is not configured',
+  REPO_DELETED: 'Repository deleted',
+} as const;
+
+export type MessageKey = keyof typeof MESSAGES;
