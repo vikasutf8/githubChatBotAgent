@@ -20,6 +20,7 @@ export type ChatSessionSummary = {
   id: string;
   repoWorkspaceId: string;
   repoSessionName: string;
+  isProjectChat: boolean;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -47,6 +48,17 @@ export type ChatAnswerResult = {
   answer: string;
   sources: ChatSource[];
   tokenUsage: ChatTokenUsage;
+};
+
+export type ProjectChatResult = {
+  chat: ChatSessionSummary | null;
+  messages: ChatMessageListResult;
+};
+
+export type ProjectChatAnswerResult = ChatAnswerResult & {
+  chat: ChatSessionSummary;
+  userMessage: ChatMessageSummary;
+  message: ChatMessageSummary;
 };
 
 export type ChatTurn = {

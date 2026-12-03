@@ -8,6 +8,8 @@ import {
   MESSAGES,
 } from '../constants';
 import {
+  CHAT_TITLE_FALLBACK_MAX_LENGTH,
+  CHAT_TITLE_SYSTEM_PROMPT,
   INVALID_CITATION_ANSWER,
   PROMPT_VERSION,
 } from '../constants/prompts';
@@ -25,6 +27,8 @@ import type {
   ChatSessionSummary,
   ChatSource,
   ChatTokenUsage,
+  ProjectChatAnswerResult,
+  ProjectChatResult,
   RagPrompt,
 } from '../types/chat.types';
 import type {
@@ -55,7 +59,27 @@ type GenerateAnswerResult = {
   tokenUsage: ChatTokenUsage;
 };
 
+type PersistExchangeResult = {
+  session: RepoSessionRecord;
+  userMessage: ChatMessageSummary;
+  assistantMessage: ChatMessageSummary;
+};
+
+type SessionAnswerResult = ChatAnswerResult & PersistExchangeResult;
+
+const CHAT_TITLE_TIMEOUT_MS = 10_000;
+const CHAT_TITLE_MAX_OUTPUT_TOKENS = 32;
+const CHAT_TITLE_ANSWER_MAX_CHARS = 2_000;
+
 let chatClient: GoogleGenAI | null = null;
+
+function isDuplicateKeyError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+
+  return (error as { code?: number }).code === 11000;
+}
 
 function toObjectId(value: string): Types.ObjectId {
   return new Types.ObjectId(value);
@@ -86,6 +110,7 @@ function toChatSessionSummary(session: RepoSessionRecord): ChatSessionSummary {
     id: session._id.toString(),
     repoWorkspaceId: session.repoWorkspaceId.toString(),
     repoSessionName: session.repoSessionName,
+    isProjectChat: session.isProjectChat === true,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
   };
@@ -143,6 +168,64 @@ async function loadOwnedWorkspace(
     .exec()) as RepoWorkspaceRecord | null;
 }
 
+async function findProjectChat(
+  userId: string,
+  workspaceId: Types.ObjectId,
+): Promise<RepoSessionRecord | null> {
+  return (await RepoSessionModel.findOne({
+    userId: toObjectId(userId),
+    repoWorkspaceId: workspaceId,
+    isProjectChat: true,
+  })
+    .maxTimeMS(env.MONGODB_QUERY_TIMEOUT_MS)
+    .lean()
+    .exec()) as RepoSessionRecord | null;
+}
+
+/**
+ * Resolves the single automatic chat for a repository, creating it on first
+ * use. The partial unique index makes concurrent first questions converge on
+ * one chat.
+ */
+async function findOrCreateProjectChat(
+  userId: string,
+  workspace: RepoWorkspaceRecord,
+): Promise<RepoSessionRecord> {
+  const existing = await findProjectChat(userId, workspace._id);
+
+  if (existing !== null) {
+    return existing;
+  }
+
+  try {
+    const session = (await RepoSessionModel.create({
+      userId: toObjectId(userId),
+      repoWorkspaceId: workspace._id,
+      repoSessionName: workspace.repoFullName,
+      isProjectChat: true,
+    })) as RepoSessionRecord;
+
+    traceStep('PROJECT-CHAT-1', 'project chat created', {
+      repoId: workspace._id.toString(),
+      sessionId: session._id.toString(),
+    });
+
+    return session;
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) {
+      throw error;
+    }
+
+    const raced = await findProjectChat(userId, workspace._id);
+
+    if (raced === null) {
+      throw error;
+    }
+
+    return raced;
+  }
+}
+
 function getChatClient(): GoogleGenAI {
   if (env.GEMINI_API_KEY.trim() === '') {
     throw new ApiError(
@@ -155,6 +238,86 @@ function getChatClient(): GoogleGenAI {
   chatClient ??= new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
 
   return chatClient;
+}
+
+function fallbackChatTitle(question: string): string {
+  const normalized = question.replace(/\s+/g, ' ').trim();
+
+  if (normalized.length <= CHAT_TITLE_FALLBACK_MAX_LENGTH) {
+    return normalized;
+  }
+
+  return `${normalized.slice(0, CHAT_TITLE_FALLBACK_MAX_LENGTH - 3).trimEnd()}...`;
+}
+
+function normalizeChatTitle(raw: string): string {
+  const firstLine = raw.split(/\r?\n/, 1)[0] ?? '';
+  const withoutPrefix = firstLine.replace(/^title\s*:\s*/i, '');
+  const withoutQuotes = withoutPrefix.replace(/^["'`]+|["'`]+$/g, '');
+
+  return withoutQuotes.replace(/\s+/g, ' ').trim().slice(0, 120).trim();
+}
+
+/**
+ * Generates a short title from the first question/answer. Title generation is
+ * best-effort: a provider failure must never fail the user's chat request.
+ */
+async function generateChatTitle(question: string, answer: string): Promise<string> {
+  const fallback = fallbackChatTitle(question);
+  const startedAt = Date.now();
+
+  try {
+    const client = getChatClient();
+    const response = await withTimeout(
+      client.models.generateContent({
+        model: env.GEMINI_CHAT_MODEL,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text:
+                  `Question:\n${question}\n\n` +
+                  `Answer:\n${answer.slice(0, CHAT_TITLE_ANSWER_MAX_CHARS)}`,
+              },
+            ],
+          },
+        ],
+        config: {
+          systemInstruction: CHAT_TITLE_SYSTEM_PROMPT,
+          temperature: 0.2,
+          maxOutputTokens: CHAT_TITLE_MAX_OUTPUT_TOKENS,
+          httpOptions: { timeout: CHAT_TITLE_TIMEOUT_MS },
+        },
+      }),
+      CHAT_TITLE_TIMEOUT_MS,
+    );
+
+    const title = normalizeChatTitle(response.text ?? '');
+
+    if (title === '') {
+      return fallback;
+    }
+
+    traceStep('TITLE-1', 'project chat title generated', {
+      durationMs: Date.now() - startedAt,
+    });
+
+    return title;
+  } catch (error) {
+    logger.warn(
+      {
+        durationMs: Date.now() - startedAt,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+        err: error,
+      },
+      'Project chat title generation failed',
+    );
+    traceStep('TITLE-ERR', 'project chat title generation failed', {
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    });
+    return fallback;
+  }
 }
 
 async function generateAnswer(prompt: RagPrompt): Promise<GenerateAnswerResult> {
@@ -260,14 +423,16 @@ type PersistExchangeInput = {
   answer: string;
   sources: ChatSource[];
   tokenUsage: ChatTokenUsage;
+  sessionName?: string;
 };
 
 /**
  * Persists a completed exchange only after retrieval/generation succeeds.
  * A deleted session is treated as gone; if the session disappears between the
- * check and the insert, the inserted messages are removed again.
+ * check and the insert, the inserted messages are removed again. The session
+ * update also applies the generated project-chat title when provided.
  */
-async function persistExchange(input: PersistExchangeInput): Promise<void> {
+async function persistExchange(input: PersistExchangeInput): Promise<PersistExchangeResult> {
   const userObjectId = toObjectId(input.userId);
   const sessionExists = await RepoSessionModel.exists({
     _id: input.session._id,
@@ -278,7 +443,7 @@ async function persistExchange(input: PersistExchangeInput): Promise<void> {
     throw sessionNotFound();
   }
 
-  await RepoMessageModel.insertMany(
+  const inserted = (await RepoMessageModel.insertMany(
     [
       {
         userId: userObjectId,
@@ -298,14 +463,29 @@ async function persistExchange(input: PersistExchangeInput): Promise<void> {
       },
     ],
     { ordered: true },
-  );
+  )) as RepoMessageRecord[];
 
-  const updatedSession = await RepoSessionModel.updateOne(
+  const userMessage = inserted[0];
+  const assistantMessage = inserted[1];
+
+  if (userMessage === undefined || assistantMessage === undefined) {
+    throw chatFailure();
+  }
+
+  const updatedSession = (await RepoSessionModel.findOneAndUpdate(
     { _id: input.session._id, userId: userObjectId },
-    { $set: { updatedAt: new Date() } },
-  ).maxTimeMS(env.MONGODB_QUERY_TIMEOUT_MS);
+    {
+      $set: {
+        updatedAt: new Date(),
+        ...(input.sessionName !== undefined ? { repoSessionName: input.sessionName } : {}),
+      },
+    },
+    { new: true, lean: true },
+  )
+    .maxTimeMS(env.MONGODB_QUERY_TIMEOUT_MS)
+    .exec()) as RepoSessionRecord | null;
 
-  if (updatedSession.matchedCount === 0) {
+  if (updatedSession === null) {
     await RepoMessageModel.deleteMany({
       repoSessionId: input.session._id,
       userId: userObjectId,
@@ -321,6 +501,12 @@ async function persistExchange(input: PersistExchangeInput): Promise<void> {
     promptTokens: input.tokenUsage.promptTokens,
     completionTokens: input.tokenUsage.completionTokens,
   });
+
+  return {
+    session: updatedSession,
+    userMessage: toChatMessageSummary(userMessage),
+    assistantMessage: toChatMessageSummary(assistantMessage),
+  };
 }
 
 /**
@@ -427,31 +613,27 @@ export async function getRepoSession(
 }
 
 /**
- * Lists messages for one chat session owned by the caller in chronological
- * order, oldest first, so the latest message appears at the end.
- *
- * @throws ApiError 404 when the session is missing or not owned
+ * Loads one page of messages newest-first for API consumers.
  */
-export async function listSessionMessages(
+async function querySessionMessages(
   userId: string,
-  sessionId: string,
+  sessionId: Types.ObjectId,
   query: ListMessagesQuery,
 ): Promise<ChatMessageListResult> {
-  const session = await loadOwnedSession(userId, sessionId);
   const filter = {
-    repoSessionId: session._id,
+    repoSessionId: sessionId,
     userId: toObjectId(userId),
   };
 
   traceStep('MSG-1', 'loading chat messages', {
-    sessionId,
+    sessionId: sessionId.toString(),
     page: query.page,
     limit: query.limit,
   });
 
   const [messages, totalItems] = await Promise.all([
     RepoMessageModel.find(filter)
-      .sort({ createdAt: 1, _id: 1 })
+      .sort({ createdAt: -1, _id: -1 })
       .skip((query.page - 1) * query.limit)
       .limit(query.limit)
       .maxTimeMS(env.MONGODB_QUERY_TIMEOUT_MS)
@@ -466,6 +648,20 @@ export async function listSessionMessages(
     items: messages.map(toChatMessageSummary),
     pagination: buildPaginationMeta(query.page, query.limit, totalItems),
   };
+}
+
+/**
+ * Lists messages for one chat session owned by the caller, newest first.
+ *
+ * @throws ApiError 404 when the session is missing or not owned
+ */
+export async function listSessionMessages(
+  userId: string,
+  sessionId: string,
+  query: ListMessagesQuery,
+): Promise<ChatMessageListResult> {
+  const session = await loadOwnedSession(userId, sessionId);
+  return querySessionMessages(userId, session._id, query);
 }
 
 /**
